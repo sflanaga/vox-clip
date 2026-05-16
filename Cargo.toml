@@ -8,5 +8,6 @@ cpal = "0.15"
 whisper-rs = { version = "0.16.0", features = ["cuda"] }
 ctrlc = "3.4"
 chrono = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
 
 
