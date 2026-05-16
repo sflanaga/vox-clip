@@ -65,13 +65,15 @@ The VAD thread processes incoming audio one **30 ms frame** at a time, regardles
 | `speech_frames` | Count of non-silent frames seen since `speech_started` — used to reject short noise bursts |
 | `silent_frames` | Count of consecutive silent frames since the last speech frame |
 | `speech_start` | `Instant` recorded the moment the first speech frame of the current window arrived; used for latency calculation |
+| `park_start` | `Option<Instant>` set when the buffer is parked (below `min_chunk_secs`); drives the flush-silence timer |
 | `backpressure_logged` | De-duplication flag so a backed-up inference queue only logs once per event |
 
 **Transition rules:**
 
-1. **Leading silence** — discarded, no state change.  
-2. **Speech frame arrives** — if `speech_started` is false, record `speech_start`. Set `speech_started = true`, increment `speech_frames`, reset `silent_frames`, append frame to `speech_buf`.  
+1. **Leading silence, empty buffer** — discarded, no state change.
+2. **Speech frame arrives** — if `speech_started` is false, record `speech_start` and cancel `park_start`. Set `speech_started = true`, increment `speech_frames`, reset `silent_frames`, append frame to `speech_buf`.
 3. **Silent frame while in speech** — increment `silent_frames`, still append to `speech_buf` (so the audio across a natural pause mid-sentence is preserved).
+4. **Silent frame while buffer is parked** (`speech_started == false`, `speech_buf` non-empty) — start `park_start` timer if not already running. The frame itself is discarded (not appended).
 
 **Cut conditions** (checked after every frame):
 
@@ -79,19 +81,26 @@ The VAD thread processes incoming audio one **30 ms frame** at a time, regardles
 |---|---|---|
 | `hangover_expired` | `speech_started && silent_frames >= hangover_frames && speech_frames >= min_speech_frames` | End of a natural pause |
 | `max_exceeded` | `speech_buf.len() >= max_chunk_samples` | Safety valve — Whisper's 30 s limit |
+| `flush_due` | `!speech_buf.is_empty() && !speech_started && park_start.elapsed() >= flush_silence_secs` | Parked buffer has been silent too long |
 
 **`hangover_frames`** is `(hangover_ms + 29) / 30` — the number of consecutive silent 30 ms frames that must pass before a pause is declared. Default 400 ms → 14 frames.
 
 **`min_speech_frames = 3`** (~90 ms) filters out single-click noise bursts that would otherwise trigger a cut immediately.
 
-### Minimum Clip Duration
+### Minimum Clip Duration and Flush-Silence Timer
 
 When a pause is detected (`hangover_expired`), the VAD first checks whether the accumulated audio is at least `min_chunk_secs` long (default 5 s):
 
-- **Too short:** VAD state (`speech_started`, `speech_frames`, `silent_frames`) is reset so the next speech onset is detected cleanly, but `speech_buf` is *kept*. The next utterance is appended to the existing buffer, gradually building toward the minimum length before submission.  
+- **Too short:** VAD state (`speech_started`, `speech_frames`, `silent_frames`) is reset so the next speech onset is detected cleanly, but `speech_buf` is *kept*. The `park_start` timer is started. The next utterance appends to the existing buffer, building toward the minimum.
 - **Long enough:** the clip is submitted to inference (subject to backpressure, below).
 
-`max_exceeded` always overrides the minimum — no clip will grow beyond `max_chunk_secs` (default 30 s).
+**Flush-silence timer (`flush_due`):** While the buffer is parked, every subsequent silent frame checks whether `park_start.elapsed() >= flush_silence_secs` (default 3.0 s). If the user remains silent for that long, the buffer is force-submitted to inference regardless of its size — bypassing the minimum. This prevents a short utterance from being trapped indefinitely when the speaker stops talking.
+
+Key interactions:
+- When **new speech arrives** while the buffer is parked, `park_start` is cancelled and normal accumulation continues — the 5 s minimum is still enforced on the next hangover.
+- When the flush fires and inference is **backed up** (`TrySendError::Full`), `park_start` is reset to `now()` so the flush retries after another `flush_silence_secs` rather than spinning.
+- `max_exceeded` always overrides everything — no clip ever exceeds `max_chunk_secs` (default 30 s).
+- At shutdown (`stop`), any parked buffer with at least `min_speech_frames` is flushed unconditionally.
 
 ---
 
@@ -125,7 +134,9 @@ Microphone
 │  Stage 3 — Inference thread                  │
 │  - Calls transcribe_chunk() on each clip     │
 │  - Runs Whisper on GPU                       │
+│  - Filters segments by quality scores        │
 │  - Prints [HH:MM:SS +Xms] text to stdout     │
+│  - Prints [undecipherable] for noise-only    │
 │  - Updates context_text for next prompt      │
 └──────────────────────────────────────────────┘
 ```
@@ -156,6 +167,34 @@ Each transcribed clip prints to stdout:
 - `+1843ms` — time elapsed between first voice sample of the clip and the printed result
 - Text begins on the same line; consecutive clips each start with `\n` so they form a readable transcript
 
+If a clip contained audible noise but every segment failed quality filtering, the output is:
+
+```
+[14:32:07 +1843ms] [undecipherable]
+```
+
+`[undecipherable]` is never fed back into `context_text` (the `initial_prompt`) to avoid corrupting Whisper's linguistic context for the next clip.
+
+### Segment Quality Filtering
+
+Whisper operates at two levels of granularity: a *clip* (the whole audio buffer submitted) and *segments* (shorter time-aligned phrases within it). After inference, each segment carries two quality metrics that `transcribe_chunk` reads before accepting the text:
+
+**`no_speech_probability`** (from `WhisperSegment::no_speech_probability()`)  
+Whisper's own probability estimate that the segment contains no real speech. Computed during decoding from the `[_NOSP_]` token probability. Values close to 1.0 indicate the model believes it heard silence or unintelligible noise. Segments where this exceeds `no_speech_threshold` (default `0.6`) are suppressed.
+
+**`avg_logprob`** (computed in `transcribe_chunk`)  
+The average natural log of each token's output probability across the segment. Formally:
+
+$$\text{avg\_logprob} = \frac{1}{N} \sum_{i=1}^{N} \ln(p_i)$$
+
+Values close to 0 mean high confidence; large negative values mean the model was guessing. `avg_logprob` is not directly exposed by `WhisperSegment` in whisper-rs 0.16, so it is computed by iterating `seg.get_token(i)` → `token.token_probability().ln()`. Segments below `logprob_threshold` (default `-1.0`) are suppressed.
+
+**Decision logic per clip:**
+- A segment is emitted if *both* checks pass.
+- If a segment fails either check, it is skipped and a `[suppressed]` line is written to stderr with the raw scores (useful for threshold tuning).
+- If *every* segment in the clip was suppressed and at least one segment existed, `[undecipherable]` is returned instead of an empty string — indicating audible noise with no recognisable speech.
+- If no segments were produced at all (Whisper returned nothing), an empty string is returned and nothing is printed.
+
 ### Shutdown Sequence
 
 Ctrl-C triggers an escalating shutdown governed by how many times it is pressed:
@@ -176,4 +215,7 @@ Ctrl-C triggers an escalating shutdown governed by how many times it is pressed:
 | `--hangover-ms <ms>` | `400` | Silence duration after speech before a cut is made |
 | `--silence-threshold <f>` | `0.01` | RMS level below which a frame is considered silent |
 | `--min-chunk-secs <s>` | `5` | Minimum clip length before submitting to inference |
+| `--flush-silence-secs <s>` | `3.0` | Force-submit a parked buffer after this many seconds of continued silence |
+| `--no-speech-threshold <f>` | `0.6` | Suppress a segment if Whisper's no-speech probability exceeds this value |
+| `--logprob-threshold <f>` | `-1.0` | Suppress a segment if its average token log-probability falls below this value |
 | `--max-chunk-secs <s>` | `30` | Maximum clip length (Whisper hard limit guard) |

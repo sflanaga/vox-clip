@@ -12,11 +12,14 @@ struct Config {
     min_chunk_secs: usize,
     silence_threshold: f32,
     hangover_ms: u64,
+    flush_silence_secs: f32,
+    no_speech_threshold: f32,
+    logprob_threshold: f32,
 }
 
 impl Config {
     fn from_args() -> Self {
-        let mut cfg = Config { sample_rate: 16000, max_chunk_secs: 30, min_chunk_secs: 5, silence_threshold: 0.01, hangover_ms: 400 };
+        let mut cfg = Config { sample_rate: 16000, max_chunk_secs: 30, min_chunk_secs: 5, silence_threshold: 0.01, hangover_ms: 400, flush_silence_secs: 3.0, no_speech_threshold: 0.6, logprob_threshold: -1.0 };
         let args: Vec<String> = std::env::args().collect();
         let mut i = 1;
         while i < args.len() {
@@ -39,6 +42,24 @@ impl Config {
                         .unwrap_or_else(|| { eprintln!("--min-chunk-secs requires a value"); std::process::exit(1); });
                     i += 2;
                 }
+                "--flush-silence-secs" => {
+                    cfg.flush_silence_secs = args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| { eprintln!("--flush-silence-secs requires a value"); std::process::exit(1); });
+                    i += 2;
+                }
+                "--no-speech-threshold" => {
+                    cfg.no_speech_threshold = args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| { eprintln!("--no-speech-threshold requires a value"); std::process::exit(1); });
+                    i += 2;
+                }
+                "--logprob-threshold" => {
+                    cfg.logprob_threshold = args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| { eprintln!("--logprob-threshold requires a value"); std::process::exit(1); });
+                    i += 2;
+                }
                 "--hangover-ms" => {
                     cfg.hangover_ms = args.get(i + 1)
                         .and_then(|v| v.parse().ok())
@@ -57,6 +78,9 @@ impl Config {
                     eprintln!("  --hangover-ms <ms>        Silence after speech before cutting (default: 400)");
                     eprintln!("  --silence-threshold <f>   RMS below this is treated as silence (default: 0.01)");
                     eprintln!("  --min-chunk-secs <s>      Minimum audio length before submitting to inference (default: 5)");
+                    eprintln!("  --flush-silence-secs <s>  Flush parked buffer after this many seconds of silence (default: 3.0)");
+                    eprintln!("  --no-speech-threshold <f> Suppress segment if no_speech_prob exceeds this (default: 0.6)");
+                    eprintln!("  --logprob-threshold <f>   Suppress segment if avg token logprob below this (default: -1.0)");
                     eprintln!("  --max-chunk-secs <s>      Force a cut after this many seconds of speech (default: 30)");
                     std::process::exit(0);
                 }
@@ -106,11 +130,12 @@ fn main() {
 
     // ── Stage 2: VAD thread ─────────────────────────────────────────────────
     // Receives raw frames, runs the VAD state machine, sends complete clips.
-    let sample_rate      = cfg.sample_rate;
-    let max_chunk_secs   = cfg.max_chunk_secs;
-    let min_chunk_secs   = cfg.min_chunk_secs;
-    let silence_threshold = cfg.silence_threshold;
-    let hangover_ms      = cfg.hangover_ms;
+    let sample_rate        = cfg.sample_rate;
+    let max_chunk_secs     = cfg.max_chunk_secs;
+    let min_chunk_secs     = cfg.min_chunk_secs;
+    let silence_threshold  = cfg.silence_threshold;
+    let hangover_ms        = cfg.hangover_ms;
+    let flush_silence_secs = cfg.flush_silence_secs;
 
     let vad_handle = std::thread::spawn(move || {
         let frame_samples     = (sample_rate as usize * 30) / 1000; // 30ms frames
@@ -125,6 +150,9 @@ fn main() {
         let mut silent_frames  = 0usize;
         let mut backpressure_logged = false;
         let mut speech_start: Instant = Instant::now(); // set when speech_started flips true
+        // When a buffer is parked (below min_chunk_secs), record when parking began so
+        // we can force-flush if silence persists beyond flush_silence_secs.
+        let mut park_start: Option<Instant> = None;
 
         // raw_rx.recv() blocks until a frame arrives or the sender (cpal stream)
         // is dropped (SIGINT → stream dropped in main).
@@ -143,20 +171,32 @@ fn main() {
                     speech_started = true;
                     speech_frames += 1;
                     silent_frames = 0;
+                    park_start = None; // new speech arrived — cancel flush timer
                     speech_buf.extend_from_slice(frame);
                 } else if speech_started {
                     silent_frames += 1;
                     speech_buf.extend_from_slice(frame);
+                } else if !speech_buf.is_empty() {
+                    // Buffer is parked (speech_started == false but buf non-empty).
+                    // Tick the flush timer; leading silence frames are discarded.
+                    if park_start.is_none() {
+                        park_start = Some(Instant::now());
+                    }
                 }
-                // Leading silence before any speech: discard.
+                // Leading silence with empty buffer: discard.
 
                 let hangover_expired = speech_started
                     && silent_frames >= hangover_frames
                     && speech_frames >= min_speech_frames;
                 let max_exceeded = speech_buf.len() >= max_chunk_samples;
+                let flush_due = !speech_buf.is_empty()
+                    && !speech_started
+                    && park_start.map_or(false, |t| {
+                        t.elapsed() >= Duration::from_secs_f32(flush_silence_secs)
+                    });
 
-                if hangover_expired || max_exceeded {
-                    let reason = if max_exceeded { "max duration" } else { "pause" };
+                if hangover_expired || max_exceeded || flush_due {
+                    let reason = if max_exceeded { "max duration" } else if flush_due { "flush-silence" } else { "pause" };
                     let secs = speech_buf.len() as f32 / sample_rate as f32;
 
                     if max_exceeded {
@@ -168,14 +208,37 @@ fn main() {
                         speech_started = false;
                         speech_frames = 0;
                         silent_frames = 0;
+                        park_start = None;
+                    } else if flush_due {
+                        // Parked buffer has been silent too long — force submit regardless of min size.
+                        eprintln!("\n[{reason}] submitting {secs:.2}s to inference");
+                        match clip_tx.try_send((std::mem::take(&mut speech_buf), reason.to_string(), speech_start)) {
+                            Ok(()) => {
+                                speech_started = false;
+                                speech_frames = 0;
+                                silent_frames = 0;
+                                park_start = None;
+                                backpressure_logged = false;
+                            }
+                            Err(mpsc::TrySendError::Full(returned)) => {
+                                speech_buf = returned.0;
+                                // Reset park timer so we try again after another flush_silence_secs.
+                                park_start = Some(Instant::now());
+                                if !backpressure_logged {
+                                    eprintln!("\n[backpressure] inference busy, accumulating...");
+                                    backpressure_logged = true;
+                                }
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break 'outer,
+                        }
                     } else {
                         // Pause detected: only send if we have enough audio and inference isn't backed up.
                         if speech_buf.len() < min_chunk_samples {
-                            // Too short — wait for more speech before submitting.
-                            // Reset VAD state but keep speech_buf so next utterance appends to it.
+                            // Too short — park the buffer and start the flush timer.
                             speech_started = false;
                             speech_frames = 0;
                             silent_frames = 0;
+                            // park_start will be set on the next silent frame (handled above).
                         } else {
                         match clip_tx.try_send((std::mem::take(&mut speech_buf), reason.to_string(), speech_start)) {
                             Ok(()) => {
@@ -183,6 +246,7 @@ fn main() {
                                 speech_started = false;
                                 speech_frames = 0;
                                 silent_frames = 0;
+                                park_start = None;
                                 backpressure_logged = false;
                             }
                             Err(mpsc::TrySendError::Full(returned)) => {
@@ -201,8 +265,8 @@ fn main() {
             }
         }
 
-        // raw_rx drained — flush any remaining speech.
-        if speech_started && speech_frames >= min_speech_frames {
+        // raw_rx drained — flush any remaining speech (including parked buffers).
+        if !speech_buf.is_empty() && (speech_started || park_start.is_some()) && speech_frames >= min_speech_frames {
             let secs = speech_buf.len() as f32 / sample_rate as f32;
             eprintln!("\n[stop] submitting {secs:.2}s to inference");
             let _ = clip_tx.send((speech_buf, "stop".to_string(), speech_start));
@@ -216,9 +280,11 @@ fn main() {
     let infer_handle = std::thread::spawn(move || {
         let mut state = ctx.create_state().expect("Failed to create Whisper state");
         let mut context_text = String::new();
+        let no_speech_threshold = cfg.no_speech_threshold;
+        let logprob_threshold   = cfg.logprob_threshold;
 
         for (samples, _reason, chunk_start) in clip_rx {
-            let text = transcribe_chunk(&mut state, &samples, &context_text);
+            let text = transcribe_chunk(&mut state, &samples, &context_text, no_speech_threshold, logprob_threshold);
             if !text.is_empty() {
                 let latency_ms = chunk_start.elapsed().as_millis();
                 let ts = chrono::Local::now().format("%H:%M:%S");
@@ -306,7 +372,7 @@ fn is_silent(samples: &[f32], threshold: f32) -> bool {
     rms < threshold
 }
 
-fn transcribe_chunk(state: &mut whisper_rs::WhisperState, samples: &[f32], prompt: &str) -> String {
+fn transcribe_chunk(state: &mut whisper_rs::WhisperState, samples: &[f32], prompt: &str, no_speech_thold: f32, logprob_thold: f32) -> String {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(4);
     params.set_single_segment(false);
@@ -326,12 +392,37 @@ fn transcribe_chunk(state: &mut whisper_rs::WhisperState, samples: &[f32], promp
 
     let mut text = String::new();
     let n = state.full_n_segments();
+    let mut suppressed = 0i32;
     for i in 0..n {
         if let Some(seg) = state.get_segment(i) {
-            if let Ok(s) = seg.to_str() {
+            // Compute avg log-probability from token probabilities.
+            let n_tok = seg.n_tokens();
+            let avg_logprob = if n_tok > 0 {
+                let sum: f32 = (0..n_tok)
+                    .filter_map(|t| seg.get_token(t))
+                    .map(|tok| tok.token_probability().max(1e-9).ln())
+                    .sum();
+                sum / n_tok as f32
+            } else {
+                f32::NEG_INFINITY
+            };
+
+            let no_speech = seg.no_speech_probability() > no_speech_thold;
+            let low_conf  = avg_logprob < logprob_thold;
+
+            if no_speech || low_conf {
+                eprintln!("[suppressed] no_speech_prob={:.2} avg_logprob={:.2}",
+                    seg.no_speech_probability(), avg_logprob);
+                suppressed += 1;
+            } else if let Ok(s) = seg.to_str() {
                 text.push_str(s);
             }
         }
+    }
+    // If every segment was suppressed and there were segments, the clip had
+    // audible noise but no recognisable speech — emit a placeholder.
+    if text.is_empty() && suppressed > 0 {
+        return "[undecipherable]".to_string();
     }
     text
 }
