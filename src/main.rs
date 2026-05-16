@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 const PID_FILE: &str = "/tmp/vox_clip.pid";
@@ -12,13 +12,15 @@ const MODEL_PATH: &str = "/home/sflan/models/ggml-large-v3-turbo.bin";
 
 struct Config {
     sample_rate: u32,
-    chunk_secs: usize,
+    max_chunk_secs: usize,
     silence_threshold: f32,
+    overlap_secs: usize,
+    hangover_ms: u64,
 }
 
 impl Config {
     fn from_args() -> Self {
-        let mut cfg = Config { sample_rate: 16000, chunk_secs: 2, silence_threshold: 0.01 };
+        let mut cfg = Config { sample_rate: 16000, max_chunk_secs: 30, silence_threshold: 0.01, overlap_secs: 1, hangover_ms: 400 };
         let args: Vec<String> = std::env::args().collect();
         let mut i = 1;
         while i < args.len() {
@@ -29,10 +31,16 @@ impl Config {
                         .unwrap_or_else(|| { eprintln!("--sample-rate requires a value"); std::process::exit(1); });
                     i += 2;
                 }
-                "--chunk-secs" => {
-                    cfg.chunk_secs = args.get(i + 1)
+                "--max-chunk-secs" => {
+                    cfg.max_chunk_secs = args.get(i + 1)
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| { eprintln!("--chunk-secs requires a value"); std::process::exit(1); });
+                        .unwrap_or_else(|| { eprintln!("--max-chunk-secs requires a value"); std::process::exit(1); });
+                    i += 2;
+                }
+                "--hangover-ms" => {
+                    cfg.hangover_ms = args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| { eprintln!("--hangover-ms requires a value"); std::process::exit(1); });
                     i += 2;
                 }
                 "--silence-threshold" => {
@@ -41,11 +49,19 @@ impl Config {
                         .unwrap_or_else(|| { eprintln!("--silence-threshold requires a value"); std::process::exit(1); });
                     i += 2;
                 }
+                "--overlap-secs" => {
+                    cfg.overlap_secs = args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| { eprintln!("--overlap-secs requires a value"); std::process::exit(1); });
+                    i += 2;
+                }
                 "--help" | "-h" => {
                     eprintln!("Usage: vox-clip [OPTIONS]");
                     eprintln!("  --sample-rate <Hz>        Audio sample rate (default: 16000)");
-                    eprintln!("  --chunk-secs <s>          Seconds of audio per inference chunk (default: 2)");
+                    eprintln!("  --hangover-ms <ms>        Silence after speech before cutting (default: 400)");
                     eprintln!("  --silence-threshold <f>   RMS below this is treated as silence (default: 0.01)");
+                    eprintln!("  --overlap-secs <s>        Audio overlap prepended to each chunk (default: 1)");
+                    eprintln!("  --max-chunk-secs <s>      Force a cut after this many seconds of speech (default: 30)");
                     std::process::exit(0);
                 }
                 other => {
@@ -111,46 +127,119 @@ fn main() {
     let audio_transcribe = audio_buffer.clone();
     let running_transcribe = running.clone();
     let sample_rate = cfg.sample_rate;
-    let chunk_secs = cfg.chunk_secs;
+    let max_chunk_secs = cfg.max_chunk_secs;
     let silence_threshold = cfg.silence_threshold;
+    let overlap_secs = cfg.overlap_secs;
+    let hangover_ms = cfg.hangover_ms;
     let transcribe_handle = std::thread::spawn(move || {
         let mut state = ctx.create_state().expect("Failed to create Whisper state");
         let mut processed: usize = 0;
-        let chunk_samples = sample_rate as usize * chunk_secs;
-        let mut deadline = Instant::now() + Duration::from_secs(chunk_secs as u64);
 
-        loop {
-            std::thread::sleep(Duration::from_millis(50));
+        // VAD parameters
+        let frame_samples = (sample_rate as usize * 30) / 1000; // 30 ms per VAD frame
+        let hangover_frames = ((hangover_ms as usize) + 29) / 30; // frames of silence before cut
+        let min_speech_frames = 3;  // ~90 ms — ignore noise bursts shorter than this
+        let max_chunk_samples = sample_rate as usize * max_chunk_secs;
+        let overlap_samples = sample_rate as usize * overlap_secs;
+
+        let mut overlap_audio: Vec<f32> = Vec::new();
+        let mut context_text = String::new();
+
+        // VAD state
+        let mut speech_buf: Vec<f32> = Vec::new();
+        let mut speech_started = false;
+        let mut speech_frames = 0usize;
+        let mut silent_frames = 0usize;
+
+        'outer: loop {
+            std::thread::sleep(Duration::from_millis(10));
 
             let still_running = running_transcribe.load(Ordering::SeqCst);
-            let available = audio_transcribe.lock().unwrap().len() - processed;
 
-            // Process when a full chunk is ready, the deadline passed, or recording stopped
-            let should_process = available >= chunk_samples
-                || Instant::now() >= deadline
-                || (!still_running && available > 0);
-
-            if should_process && available > 0 {
-                let chunk: Vec<f32> = {
-                    let buf = audio_transcribe.lock().unwrap();
-                    buf[processed..].to_vec()
-                };
-
-                let text = if is_silent(&chunk, silence_threshold) {
-                    String::new()
-                } else {
-                    transcribe_chunk(&mut state, &chunk)
-                };
-                if !text.is_empty() {
-                    print!("{}", text);
-                    std::io::stdout().flush().ok();
+            let new_samples: Vec<f32> = {
+                let buf = audio_transcribe.lock().unwrap();
+                let available = buf.len() - processed;
+                if available == 0 {
+                    if !still_running { break 'outer; }
+                    continue;
                 }
-                processed += chunk.len();
-                deadline = Instant::now() + Duration::from_secs(chunk_secs as u64);
+                // While running, only consume complete 30ms frames so VAD is consistent.
+                // On stop, consume everything so no audio is discarded.
+                let take = if still_running {
+                    (available / frame_samples) * frame_samples
+                } else {
+                    available
+                };
+                if take == 0 {
+                    if !still_running { break 'outer; }
+                    continue;
+                }
+                let s = buf[processed..processed + take].to_vec();
+                processed += take;
+                s
+            };
+
+            // Run each 30ms frame through the VAD state machine.
+            let mut offset = 0;
+            while offset < new_samples.len() {
+                let end = (offset + frame_samples).min(new_samples.len());
+                let frame = &new_samples[offset..end];
+                offset = end;
+
+                if !is_silent(frame, silence_threshold) {
+                    // Speech frame
+                    speech_started = true;
+                    speech_frames += 1;
+                    silent_frames = 0;
+                    speech_buf.extend_from_slice(frame);
+                } else if speech_started {
+                    // Silence after speech — keep in buffer so the tail of the utterance is
+                    // complete, and count towards hangover.
+                    silent_frames += 1;
+                    speech_buf.extend_from_slice(frame);
+                }
+                // Leading silence before any speech: discard.
+
+                let hangover_expired = speech_started
+                    && silent_frames >= hangover_frames
+                    && speech_frames >= min_speech_frames;
+                let max_exceeded = speech_buf.len() >= max_chunk_samples;
+
+                if hangover_expired || max_exceeded {
+                    let chunk: Vec<f32> = [overlap_audio.as_slice(), speech_buf.as_slice()].concat();
+                    let text = transcribe_chunk(&mut state, &chunk, &context_text);
+                    if !text.is_empty() {
+                        print!("{}", text);
+                        std::io::stdout().flush().ok();
+                        context_text.push_str(&text);
+                        if context_text.len() > 200 {
+                            let trim = context_text.len() - 200;
+                            context_text = context_text[trim..].to_string();
+                        }
+                    }
+                    overlap_audio = if speech_buf.len() > overlap_samples {
+                        speech_buf[speech_buf.len() - overlap_samples..].to_vec()
+                    } else {
+                        speech_buf.clone()
+                    };
+                    speech_buf.clear();
+                    speech_started = false;
+                    speech_frames = 0;
+                    silent_frames = 0;
+                }
             }
 
             if !still_running {
-                break;
+                // Flush whatever speech is in the buffer.
+                if speech_started && speech_frames >= min_speech_frames {
+                    let chunk: Vec<f32> = [overlap_audio.as_slice(), speech_buf.as_slice()].concat();
+                    let text = transcribe_chunk(&mut state, &chunk, &context_text);
+                    if !text.is_empty() {
+                        print!("{}", text);
+                        std::io::stdout().flush().ok();
+                    }
+                }
+                break 'outer;
             }
         }
     });
@@ -175,15 +264,19 @@ fn is_silent(samples: &[f32], threshold: f32) -> bool {
     rms < threshold
 }
 
-fn transcribe_chunk(state: &mut whisper_rs::WhisperState, samples: &[f32]) -> String {
+fn transcribe_chunk(state: &mut whisper_rs::WhisperState, samples: &[f32], prompt: &str) -> String {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_n_threads(4);
     params.set_single_segment(false);
+    // With a prompt we rely on linguistic context instead of internal state carry-over.
     params.set_no_context(true);
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
+    if !prompt.is_empty() {
+        params.set_initial_prompt(prompt);
+    }
 
     if state.full(params, samples).is_err() {
         return String::new();
