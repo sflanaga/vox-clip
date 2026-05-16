@@ -17,14 +17,14 @@ CPAL runs an OS callback on its own thread at whatever buffer cadence the OS dec
 
 Key configuration:
 - 1 channel (mono)
-- 16 000 Hz sample rate (configurable via `--sample-rate`)
+- 16 000 Hz sample rate (fixed — Whisper requires exactly 16 kHz and there is no resampler in the pipeline)
 - 32-bit float samples (`f32`)
 
 ### 2. Whisper — Speech Recognition Model
 
 **Library:** `whisper-rs` v0.16.0 (Rust bindings to [whisper.cpp](https://github.com/ggerganov/whisper.cpp))  
 **Feature flag:** `cuda` — inference runs on the GPU via CUDA  
-**Model file:** `ggml-large-v3-turbo.bin` (1.6 GB, loaded once at startup)  
+**Model file:** discovered at runtime — the largest file in `~/models/` is selected automatically. Falls back to `~/models/ggml-large-v3-turbo.bin` if the directory is empty. Overridable with `--model` / `VOX_CLIP_MODEL`.  
 **Role:** The *consumer* of complete speech clips. It turns audio into text.
 
 Whisper is a transformer-based encoder-decoder model. It does not process a live stream frame-by-frame; it expects a complete audio segment (up to 30 seconds) and produces a full transcript. This is why the pipeline's middle stage is necessary: something must decide *when* a complete utterance has ended before handing audio to Whisper.
@@ -115,18 +115,20 @@ Microphone
 │  Stage 1 — cpal audio capture thread         │
 │  device.build_input_stream(...)              │
 │  Callback: raw_tx.send(data.to_vec())        │
-└──────────────────┬───────────────────────────┘
-                   │  mpsc::channel<Vec<f32>>  (unbounded)
-                   │  raw_tx / raw_rx
-                   ▼
-┌──────────────────────────────────────────────┐
-│  Stage 2 — VAD thread                        │
-│  - Slices buffers into 30 ms frames          │
-│  - Runs is_silent() per frame                │
-│  - Drives speech/silence state machine       │
-│  - Accumulates speech_buf                    │
-│  - Emits complete clips when pause or max    │
-└──────────────────┬───────────────────────────┘
+│            record_tx.send(v.clone())  ──────────────────────────────┐
+└──────────────────┬───────────────────────────┘                      │
+                   │  mpsc::channel<Vec<f32>>  (unbounded)            │  mpsc::channel<Vec<f32>>
+                   │  raw_tx / raw_rx                                 │  record_tx / record_rx
+                   ▼                                                  ▼
+┌──────────────────────────────────────────────┐   ┌──────────────────────────────────────────┐
+│  Stage 2 — VAD thread                        │   │  Stage 1b — Recorder thread (optional)   │
+│  - Slices buffers into 30 ms frames          │   │  Only active when --record-to is set.    │
+│  - Runs is_silent() per frame                │   │  - Receives every raw sample from cpal   │
+│  - Drives speech/silence state machine       │   │  - Encodes 60 ms Opus frames             │
+│  - Accumulates speech_buf                    │   │  - Writes valid Ogg Opus file to disk    │
+│  - Emits complete clips when pause or max    │   │  - Stays alive until after VAD+inference │
+└──────────────────┬───────────────────────────┘   │    join (guard sender held in main)      │
+                   │                               └──────────────────────────────────────────┘
                    │  mpsc::sync_channel<(Vec<f32>, String, Instant)>  (capacity 1)
                    │  clip_tx / clip_rx
                    ▼
@@ -144,6 +146,8 @@ Microphone
 ### Channel Design and Backpressure
 
 **Channel 1 (cpal → VAD):** Unbounded `mpsc::channel`. The cpal callback must never block (doing so would cause audio dropouts). Sending into an unbounded channel is always instantaneous. The VAD thread drains it fast enough — 30 ms frame processing is trivially cheap.
+
+**Channel 1b (cpal → Recorder):** Also unbounded `mpsc::channel`. The same unbounded guarantee applies: `send()` never blocks, so the recorder can never stall the audio path. No frames are ever dropped. A *guard* clone of `record_tx` is held in `main` (separate from the copy moved into the cpal callback) and is dropped only after both VAD and inference threads are joined — this keeps the recorder channel open and the recorder thread running until the entire transcription pipeline has finished.
 
 **Channel 2 (VAD → Inference):** Bounded `mpsc::sync_channel(1)`. Capacity of 1 means the queue can hold one pending clip while inference is processing another. This creates backpressure:
 
@@ -199,9 +203,9 @@ Values close to 0 mean high confidence; large negative values mean the model was
 
 Ctrl-C triggers an escalating shutdown governed by how many times it is pressed:
 
-1. **1st Ctrl-C** — Graceful. The audio stream is dropped, which causes the cpal callback closure to be dropped, which drops `raw_tx`. The VAD thread's `raw_rx` iterator returns `Err` and exits its loop. The VAD flushes any remaining speech in `speech_buf` as a final clip, then drops `clip_tx`. The inference thread's `clip_rx` loop ends. Both threads are joined. The final newline is printed.
+1. **1st Ctrl-C** — Graceful. The audio stream is dropped, which causes the cpal callback closure to be dropped, which drops `raw_tx` (and the callback's copy of `record_tx`). The VAD thread's `raw_rx` iterator returns `Err` and exits its loop. The VAD flushes any remaining speech in `speech_buf` as a final clip, then drops `clip_tx`. The inference thread's `clip_rx` loop ends. Both threads are joined. After joining, `record_tx_guard` (the main-thread guard sender) is dropped — this is the last sender on the recorder channel, so the recorder thread's `rx` iterator returns `Err`, it encodes any remaining samples, writes the `EndOfStream` Ogg packet, and exits. The recorder thread is then joined to guarantee the file is fully written to disk before the process exits.
 
-2. **2nd Ctrl-C** — Forced. A 2-second countdown starts. If both threads have not joined within 2 seconds, `[forced exit — transcription incomplete]` is printed and the process exits with code 130.
+2. **2nd Ctrl-C** — Forced. A 2-second countdown starts. If both VAD and inference threads have not joined within 2 seconds, `[forced exit — transcription incomplete]` is printed and the process exits with code 130.
 
 3. **3rd Ctrl-C** — Immediate. `process::exit(130)` is called directly from the signal handler with no further waiting.
 
@@ -209,13 +213,17 @@ Ctrl-C triggers an escalating shutdown governed by how many times it is pressed:
 
 ## Configuration Reference
 
-| Option | Default | Description |
-|---|---|---|
-| `--sample-rate <Hz>` | `16000` | Microphone sample rate |
-| `--hangover-ms <ms>` | `400` | Silence duration after speech before a cut is made |
-| `--silence-threshold <f>` | `0.01` | RMS level below which a frame is considered silent |
-| `--min-chunk-secs <s>` | `5` | Minimum clip length before submitting to inference |
-| `--flush-silence-secs <s>` | `3.0` | Force-submit a parked buffer after this many seconds of continued silence |
-| `--no-speech-threshold <f>` | `0.6` | Suppress a segment if Whisper's no-speech probability exceeds this value |
-| `--logprob-threshold <f>` | `-1.0` | Suppress a segment if its average token log-probability falls below this value |
-| `--max-chunk-secs <s>` | `30` | Maximum clip length (Whisper hard limit guard) |
+All options accept an environment variable with the `VOX_CLIP_` prefix as an alternative to the CLI flag.
+
+| Short | Long | Env var | Default | Description |
+|---|---|---|---|---|
+| `-m` | `--model` | `VOX_CLIP_MODEL` | largest file in `~/models/` | Path to the Whisper GGML model file |
+| `-x` | `--max-chunk-secs` | `VOX_CLIP_MAX_CHUNK_SECS` | `30` | Maximum clip length in seconds (Whisper hard-limit guard) |
+| `-n` | `--min-chunk-secs` | `VOX_CLIP_MIN_CHUNK_SECS` | `5` | Minimum clip length before submitting to inference |
+| `-s` | `--silence-threshold` | `VOX_CLIP_SILENCE_THRESHOLD` | `0.01` | RMS level below which a frame is considered silent |
+| `-H` | `--hangover-ms` | `VOX_CLIP_HANGOVER_MS` | `400` | Silence duration after speech before a cut is made (ms) |
+| `-f` | `--flush-silence-secs` | `VOX_CLIP_FLUSH_SILENCE_SECS` | `3.0` | Force-submit a parked buffer after this many seconds of silence |
+| `-N` | `--no-speech-threshold` | `VOX_CLIP_NO_SPEECH_THRESHOLD` | `0.6` | Suppress a segment if Whisper's no-speech probability exceeds this |
+| `-l` | `--logprob-threshold` | `VOX_CLIP_LOGPROB_THRESHOLD` | `-1.0` | Suppress a segment if its average token log-probability is below this |
+| `-o` | `--record-to [FILE]` | `VOX_CLIP_RECORD_TO` | *(disabled)* | Write raw audio to an Ogg Opus file. Omit `FILE` to auto-generate `audio.YYYYMMDD_HHMMSS.ogg` |
+| `-q` | `--record-quality` | `VOX_CLIP_RECORD_QUALITY` | `high` | Opus quality preset: `low` (16 kbps), `medium` (32 kbps), `high` (64 kbps), `max` (unconstrained VBR) |

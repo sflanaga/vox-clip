@@ -6,7 +6,7 @@ mod transcribe;
 mod vad;
 
 use clap::Parser;
-use config::Config;
+use config::{Config, RecordQuality, SAMPLE_RATE};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
@@ -15,7 +15,13 @@ use std::time::{Duration, Instant};
 use whisper_rs::WhisperContextParameters;
 
 fn main() {
-    let cfg = Config::parse();
+    let mut cfg = Config::parse();
+
+    // Resolve the -o auto-filename sentinel (set when -o is given without a value).
+    if cfg.record_to.as_deref() == Some(std::path::Path::new("auto")) {
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        cfg.record_to = Some(std::path::PathBuf::from(format!("audio.{}.ogg", ts)));
+    }
 
     eprintln!("Loading model...");
     let ctx = whisper_rs::WhisperContext::new_with_params(&cfg.model, WhisperContextParameters::default())
@@ -43,13 +49,25 @@ fn main() {
     // raw_rx to drain and return Err — the normal shutdown signal to the VAD thread.
     // The record_tx inside the callback closes at the same time, but record_tx_guard
     // keeps the recorder channel open until we explicitly drop it below.
-    let (stream, raw_rx) = audio::build_input_stream(cfg.sample_rate, record_tx);
+    let (stream, raw_rx) = audio::build_input_stream(SAMPLE_RATE, record_tx);
     eprintln!("Listening... (Ctrl+C to stop)\n");
 
     // ── Stage 1b: recorder thread (optional) ────────────────────────────────
     let recorder_handle = if let (Some(path), Some(rx)) = (cfg.record_to.clone(), record_rx) {
-        eprintln!("[recorder] writing to {:?}", path);
-        Some(recorder::spawn_recorder_thread(path, cfg.sample_rate, rx))
+        let bitrate = match cfg.record_quality {
+            RecordQuality::Low    => opus::Bitrate::Bits(16_000),
+            RecordQuality::Medium => opus::Bitrate::Bits(32_000),
+            RecordQuality::High   => opus::Bitrate::Bits(64_000),
+            RecordQuality::Max    => opus::Bitrate::Max,
+        };
+        let label = match cfg.record_quality {
+            RecordQuality::Low    => "16kbps",
+            RecordQuality::Medium => "32kbps",
+            RecordQuality::High   => "64kbps",
+            RecordQuality::Max    => "max VBR",
+        };
+        eprintln!("[recorder] writing to {:?} (quality: {})", path, label);
+        Some(recorder::spawn_recorder_thread(path, SAMPLE_RATE, bitrate, rx))
     } else {
         None
     };
@@ -62,7 +80,7 @@ fn main() {
 
     // ── Stage 2: VAD thread ─────────────────────────────────────────────────
     let vad_handle = vad::spawn_vad_thread(
-        cfg.sample_rate,
+        SAMPLE_RATE,
         cfg.max_chunk_secs,
         cfg.min_chunk_secs,
         cfg.silence_threshold,
@@ -85,7 +103,7 @@ fn main() {
 
     let infer_handle = transcribe::spawn_infer_thread(
         ctx,
-        cfg.sample_rate,
+        SAMPLE_RATE,
         cfg.no_speech_threshold,
         cfg.logprob_threshold,
         clip_rx,
