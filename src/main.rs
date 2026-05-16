@@ -1,8 +1,36 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContextParameters};
+
+// ── Status line ─────────────────────────────────────────────────────────────
+// Shared snapshot updated by VAD and inference threads; rendered by the status
+// thread to /dev/tty at ~10 Hz so it never interferes with stdout or stderr.
+
+#[derive(Clone, Default)]
+enum VadState { #[default] Listen, Speech, Parked, Backpressure }
+
+#[derive(Clone, Default)]
+struct StatusSnapshot {
+    // VAD fields
+    vad_state:        VadState,
+    buf_secs:         f32,   // total audio in speech_buf
+    speech_secs:      f32,   // speech portion of buf
+    silence_secs:     f32,   // silence portion of buf
+    hangover_left_ms: u64,   // ms remaining in hangover countdown (0 = not ticking)
+    flush_left_secs:  f32,   // seconds until flush-silence fires (0 = not parked)
+    // Inference fields
+    inf_running:      bool,
+    inf_clip_secs:    f32,   // duration of clip currently being processed
+    inf_elapsed_secs: f32,   // how long the last completed inference took
+    inf_start:        Option<Instant>, // set when inf starts, cleared when done
+    clips_done:       u32,   // total clips fully processed
+    // Uptime
+    started:          Option<Instant>,
+    stopping:         bool,   // true after first Ctrl-C
+}
 
 const MODEL_PATH: &str = "/home/sflan/models/ggml-large-v3-turbo.bin";
 
@@ -128,6 +156,12 @@ fn main() {
     stream.play().expect("Failed to play audio stream");
     eprintln!("Listening... (Ctrl+C to stop)\n");
 
+    // ── Shared status snapshot ───────────────────────────────────────────────
+    let status = Arc::new(Mutex::new(StatusSnapshot {
+        started: Some(Instant::now()),
+        ..Default::default()
+    }));
+
     // ── Stage 2: VAD thread ─────────────────────────────────────────────────
     // Receives raw frames, runs the VAD state machine, sends complete clips.
     let sample_rate        = cfg.sample_rate;
@@ -136,6 +170,7 @@ fn main() {
     let silence_threshold  = cfg.silence_threshold;
     let hangover_ms        = cfg.hangover_ms;
     let flush_silence_secs = cfg.flush_silence_secs;
+    let status_vad         = Arc::clone(&status);
 
     let vad_handle = std::thread::spawn(move || {
         let frame_samples     = (sample_rate as usize * 30) / 1000; // 30ms frames
@@ -184,6 +219,36 @@ fn main() {
                     }
                 }
                 // Leading silence with empty buffer: discard.
+
+                // ── Update status snapshot ───────────────────────────────
+                {
+                    let buf_secs     = speech_buf.len() as f32 / sample_rate as f32;
+                    let speech_secs  = speech_frames as f32 * 0.030;
+                    let silence_secs = buf_secs - speech_secs;
+                    let hangover_left_ms = if speech_started && silent_frames > 0 && silent_frames < hangover_frames {
+                        ((hangover_frames - silent_frames) * 30) as u64
+                    } else { 0 };
+                    let flush_left_secs = park_start.map_or(0.0, |t| {
+                        (flush_silence_secs - t.elapsed().as_secs_f32()).max(0.0)
+                    });
+                    let vad_state = if backpressure_logged {
+                        VadState::Backpressure
+                    } else if park_start.is_some() {
+                        VadState::Parked
+                    } else if speech_started {
+                        VadState::Speech
+                    } else {
+                        VadState::Listen
+                    };
+                    if let Ok(mut s) = status_vad.lock() {
+                        s.vad_state        = vad_state;
+                        s.buf_secs         = buf_secs;
+                        s.speech_secs      = speech_secs.max(0.0);
+                        s.silence_secs     = silence_secs.max(0.0);
+                        s.hangover_left_ms = hangover_left_ms;
+                        s.flush_left_secs  = flush_left_secs;
+                    }
+                }
 
                 let hangover_expired = speech_started
                     && silent_frames >= hangover_frames
@@ -277,6 +342,20 @@ fn main() {
     // ── Stage 3: inference thread ───────────────────────────────────────────
     // Blocks on clip_rx. While it processes a clip the VAD thread keeps running
     // and will queue the next clip — nothing is missed.
+    //
+    // Open /dev/tty once here and share it with both the inference thread and the
+    // status thread so all terminal writes are coordinated through one mutex.
+    // If /dev/tty can't be opened (no controlling terminal), both threads fall back
+    // to stdout (inference) or silent no-op (status).
+    let tty_shared: Option<Arc<Mutex<std::fs::File>>> = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)));
+
+    let status_inf   = Arc::clone(&status);
+    let tty_inf      = tty_shared.as_ref().map(Arc::clone);
+    let infer_sample_rate = cfg.sample_rate;
     let infer_handle = std::thread::spawn(move || {
         let mut state = ctx.create_state().expect("Failed to create Whisper state");
         let mut context_text = String::new();
@@ -284,18 +363,119 @@ fn main() {
         let logprob_threshold   = cfg.logprob_threshold;
 
         for (samples, _reason, chunk_start) in clip_rx {
+            let clip_secs = samples.len() as f32 / infer_sample_rate as f32;
+            let inf_start = Instant::now();
+            if let Ok(mut s) = status_inf.lock() {
+                s.inf_running      = true;
+                s.inf_clip_secs    = clip_secs;
+                s.inf_elapsed_secs = 0.0;
+                s.inf_start        = Some(inf_start);
+            }
             let text = transcribe_chunk(&mut state, &samples, &context_text, no_speech_threshold, logprob_threshold);
+            if let Ok(mut s) = status_inf.lock() {
+                s.inf_running      = false;
+                s.inf_elapsed_secs = inf_start.elapsed().as_secs_f32();
+                s.inf_start        = None;
+                s.clips_done      += 1;
+            }
             if !text.is_empty() {
                 let latency_ms = chunk_start.elapsed().as_millis();
                 let ts = chrono::Local::now().format("%H:%M:%S");
-                print!("\n[{ts} +{latency_ms}ms] {}", text.trim_start());
-                std::io::stdout().flush().ok();
-                context_text.push_str(&text);
-                if context_text.len() > 200 {
-                    let trim = context_text.len() - 200;
-                    context_text = context_text[trim..].to_string();
+                let line = format!("[{ts} +{latency_ms}ms] {}", text.trim_start());
+                // Write through the shared tty so the status line is cleared first.
+                // \r\x1b[K clears the current status, then the transcript line, then
+                // \n moves to a fresh line so the next status tick has a clean row.
+                if let Some(ref tw) = tty_inf {
+                    if let Ok(mut f) = tw.lock() {
+                        let _ = writeln!(f, "\r\x1b[K{line}");
+                        let _ = f.flush();
+                    }
+                } else {
+                    println!("{line}");
+                    std::io::stdout().flush().ok();
+                }
+                if text != "[undecipherable]" {
+                    context_text.push_str(&text);
+                    if context_text.len() > 200 {
+                        let trim = context_text.len() - 200;
+                        context_text = context_text[trim..].to_string();
+                    }
                 }
             }
+        }
+    });
+
+    // ── Status thread (writes to /dev/tty at 10 Hz) ─────────────────────────
+    // Uses the shared tty_shared mutex so status and transcript never interleave.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let status_running  = Arc::new(AtomicBool::new(true));
+    let status_running2 = Arc::clone(&status_running);
+    let status_tty      = Arc::clone(&status);
+    let tty_status      = tty_shared.as_ref().map(Arc::clone);
+    std::thread::spawn(move || {
+        let tty_arc = match tty_status {
+            Some(a) => a,
+            None    => return, // no controlling terminal — silent no-op
+        };
+        while status_running2.load(Ordering::Relaxed) {
+            let snap = match status_tty.lock() {
+                Ok(s)  => s.clone(),
+                Err(_) => { std::thread::sleep(Duration::from_millis(100)); continue; }
+            };
+
+            // ── Fixed-width columns so the line never jumps around ────────
+            // VAD state: BACKPRESSURE is longest at 12 chars
+            let vad_label = match snap.vad_state {
+                VadState::Listen       => "LISTEN      ",
+                VadState::Speech       => "SPEECH      ",
+                VadState::Parked       => "PARKED      ",
+                VadState::Backpressure => "BACKPRESSURE",
+            };
+            // Phase prefix replaces label when stopping.
+            let phase = if snap.stopping { "STOPPING    " } else { vad_label };
+
+            let uptime = snap.started.map_or(0, |t| t.elapsed().as_secs());
+            let up_str = format!("{:02}:{:02}", uptime / 60, uptime % 60);
+
+            // cut: always 9 chars wide (' cut:X.Xs' or 9 spaces)
+            let hang_str = if snap.hangover_left_ms > 0 {
+                format!(" cut:{:3.1}s", snap.hangover_left_ms as f32 / 1000.0)
+            } else {
+                "         ".to_string()
+            };
+
+            // flush: always 9 chars wide (' fl:X.Xs' or 9 spaces)
+            let flush_str = if snap.flush_left_secs > 0.01 {
+                format!(" fl:{:4.1}s", snap.flush_left_secs)
+            } else {
+                "         ".to_string()
+            };
+
+            // INF section: fixed layout regardless of RUNNING/IDLE
+            let live_elapsed = snap.inf_start.map_or(snap.inf_elapsed_secs, |t| t.elapsed().as_secs_f32());
+            let inf_state = if snap.inf_running { "RUNNING" } else { "IDLE   " };
+            let clip_str  = if snap.inf_running {
+                format!("clip:{:5.1}s", snap.inf_clip_secs)
+            } else {
+                "clip:  --- ".to_string()
+            };
+            let time_str  = format!("t:{:5.1}s", live_elapsed);
+
+            let line = format!(
+                "VAD:{phase}  buf:{:4.1}s (sp:{:4.1}s si:{:4.1}s){hang_str}{flush_str}  │  INF:{inf_state}  {clip_str}  {time_str}  │  clips:{:3}  up:{up_str}",
+                snap.buf_secs, snap.speech_secs, snap.silence_secs, snap.clips_done,
+            );
+
+            if let Ok(mut tty) = tty_arc.lock() {
+                let _ = write!(tty, "\r\x1b[K{line}");
+                let _ = tty.flush();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Clear status line on exit.
+        if let Ok(mut tty) = tty_arc.lock() {
+            let _ = write!(tty, "\r\x1b[K");
+            let _ = tty.flush();
         }
     });
 
@@ -304,11 +484,14 @@ fn main() {
     //   1st Ctrl-C → graceful: wait for threads to finish
     //   2nd Ctrl-C → forced:   2-second grace period then process::exit
     //   3rd Ctrl-C → immediate: process::exit right now
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     let press_count = Arc::new(AtomicUsize::new(0));
     let pc = press_count.clone();
+    let status_ctrlc = Arc::clone(&status);
     ctrlc::set_handler(move || {
         let n = pc.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            if let Ok(mut s) = status_ctrlc.lock() { s.stopping = true; }
+        }
         match n {
             1 => {
                 eprint!("\n[Ctrl-C: stopping — finishing transcription... (Ctrl-C again to force)]\n");
@@ -361,6 +544,8 @@ fn main() {
 
         std::thread::sleep(Duration::from_millis(50));
     }
+    status_running.store(false, Ordering::Relaxed); // stop status thread, clears tty line
+    std::thread::sleep(Duration::from_millis(150)); // let status thread clear the line
     println!();
 }
 
