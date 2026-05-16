@@ -1,0 +1,11 @@
+[package]
+name = "vox-clip"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.15"
+whisper-rs = { version = "0.16.0", features = ["cuda"] }
+ctrlc = "3.4"
+
+
