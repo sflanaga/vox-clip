@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod recorder;
 mod status;
 mod transcribe;
 mod vad;
@@ -23,11 +24,35 @@ fn main() {
     // ── Channel: VAD thread  →  Inference thread (complete speech clips) ──
     let (clip_tx, clip_rx) = mpsc::sync_channel::<(Vec<f32>, String, Instant)>(1); // bounded: backpressure to VAD
 
+    // ── Optional recording channel (tee from cpal callback) ────────────────
+    // An *unbounded* mpsc channel is used so the cpal callback's send() never
+    // blocks or drops frames.  A guard clone of the sender is kept in main;
+    // it is dropped only after both vad_handle and infer_handle have been
+    // joined, ensuring the recorder thread stays alive — and continues
+    // draining any remaining samples — until the entire pipeline has finished.
+    let (record_tx, record_rx, record_tx_guard) = if cfg.record_to.is_some() {
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let guard = tx.clone(); // held in main until after vad+inference join
+        (Some(tx), Some(rx), Some(guard))
+    } else {
+        (None, None, None)
+    };
+
     // ── Stage 1: audio capture ──────────────────────────────────────────────
     // Dropping `stream` closes the sender inside the cpal callback, which causes
     // raw_rx to drain and return Err — the normal shutdown signal to the VAD thread.
-    let (stream, raw_rx) = audio::build_input_stream(cfg.sample_rate);
+    // The record_tx inside the callback closes at the same time, but record_tx_guard
+    // keeps the recorder channel open until we explicitly drop it below.
+    let (stream, raw_rx) = audio::build_input_stream(cfg.sample_rate, record_tx);
     eprintln!("Listening... (Ctrl+C to stop)\n");
+
+    // ── Stage 1b: recorder thread (optional) ────────────────────────────────
+    let recorder_handle = if let (Some(path), Some(rx)) = (cfg.record_to.clone(), record_rx) {
+        eprintln!("[recorder] writing to {:?}", path);
+        Some(recorder::spawn_recorder_thread(path, cfg.sample_rate, rx))
+    } else {
+        None
+    };
 
     // ── Shared status snapshot ───────────────────────────────────────────────
     let status = Arc::new(Mutex::new(status::StatusSnapshot {
@@ -142,6 +167,11 @@ fn main() {
     }
     status_running.store(false, Ordering::Relaxed); // stop status thread, clears tty line
     std::thread::sleep(Duration::from_millis(150)); // let status thread clear the line
+    // Drop the guard sender *after* VAD+inference are done.  This is the last
+    // reference to the recorder's channel — the recorder thread now sees EOF,
+    // flushes the final Opus frame, writes EndOfStream, and exits cleanly.
+    drop(record_tx_guard);
+    if let Some(rh) = recorder_handle { rh.join().ok(); } // wait for file to be fully written
     println!();
 }
 
