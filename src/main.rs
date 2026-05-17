@@ -10,12 +10,17 @@ use config::{Config, RecordQuality, SAMPLE_RATE};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Set to `true` once at startup when `--quiet` is passed.
+/// Checked by all modules before writing to stderr.
+pub static QUIET: AtomicBool = AtomicBool::new(false);
 use std::time::{Duration, Instant};
 use whisper_rs::WhisperContextParameters;
 
 fn main() {
     let mut cfg = Config::parse();
+    QUIET.store(!cfg.events, Ordering::Relaxed);
 
     // Resolve the -o auto-filename sentinel (set when -o is given without a value).
     if cfg.record_to.as_deref() == Some(std::path::Path::new("auto")) {
@@ -23,7 +28,7 @@ fn main() {
         cfg.record_to = Some(std::path::PathBuf::from(format!("audio.{}.ogg", ts)));
     }
 
-    eprintln!("Loading model...");
+    if !QUIET.load(Ordering::Relaxed) { eprintln!("Loading model..."); }
     let ctx = whisper_rs::WhisperContext::new_with_params(&cfg.model, WhisperContextParameters::default())
         .expect("Failed to load Whisper model");
 
@@ -44,12 +49,12 @@ fn main() {
         (None, None, None)
     };
 
-    // When --record-speech-only is set, the VAD thread tees speech clips to
-    // the recorder instead of the cpal callback, so silence is never written.
-    let (cpal_record_tx, vad_record_tx) = if cfg.record_speech_only {
-        (None, record_tx)
-    } else {
+    // By default the VAD thread tees speech clips to the recorder (silence excluded).
+    // With --record-raw the cpal callback feeds the recorder directly with everything.
+    let (cpal_record_tx, vad_record_tx) = if cfg.record_raw {
         (record_tx, None)
+    } else {
+        (None, record_tx)
     };
 
     // ── Stage 1: audio capture ──────────────────────────────────────────────
@@ -58,7 +63,7 @@ fn main() {
     // The record_tx inside the callback closes at the same time, but record_tx_guard
     // keeps the recorder channel open until we explicitly drop it below.
     let (stream, raw_rx) = audio::build_input_stream(SAMPLE_RATE, cpal_record_tx);
-    eprintln!("Listening... (Ctrl+C to stop)\n");
+    if !QUIET.load(Ordering::Relaxed) { eprintln!("Listening... (Ctrl+C to stop)\n"); }
 
     // ── Stage 1b: recorder thread (optional) ────────────────────────────────
     let recorder_handle = if let (Some(path), Some(rx)) = (cfg.record_to.clone(), record_rx) {
@@ -74,12 +79,14 @@ fn main() {
             RecordQuality::High   => "64kbps",
             RecordQuality::Max    => "max VBR",
         };
-        eprintln!(
-            "[recorder] writing to {:?} (quality: {}, mode: {})",
-            path,
-            label,
-            if cfg.record_speech_only { "speech-only" } else { "raw" },
-        );
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!(
+                "[recorder] writing to {:?} (quality: {}, mode: {})",
+                path,
+                label,
+                if cfg.record_raw { "raw" } else { "speech-only" },
+            );
+        }
         Some(recorder::spawn_recorder_thread(path, SAMPLE_RATE, bitrate, rx))
     } else {
         None
@@ -94,15 +101,15 @@ fn main() {
     // ── Stage 2: VAD thread ─────────────────────────────────────────────────
     let vad_handle = vad::spawn_vad_thread(
         SAMPLE_RATE,
-        cfg.max_chunk_secs,
-        cfg.min_chunk_secs,
+        cfg.max_clip_secs,
+        cfg.min_clip_secs,
         cfg.silence_threshold,
-        cfg.hangover_ms,
-        cfg.flush_silence_secs,
+        cfg.end_pause_ms,
+        cfg.park_timeout_secs,
         raw_rx,
         clip_tx,
         vad_record_tx,
-        cfg.trim_silence_ms,
+        cfg.silence_cap_ms,
         Arc::clone(&status),
     );
 
@@ -148,15 +155,19 @@ fn main() {
         }
         match n {
             1 => {
-                eprint!("\n[Ctrl-C: stopping — finishing transcription... (Ctrl-C again to force)]\n");
-                std::io::stderr().flush().ok();
+                if !crate::QUIET.load(Ordering::Relaxed) {
+                    eprint!("\n[Ctrl-C: stopping — finishing transcription... (Ctrl-C again to force)]\n");
+                    std::io::stderr().flush().ok();
+                }
             }
             2 => {
-                eprint!("\n[Ctrl-C: forcing shutdown, exiting in 2s...]\n");
-                std::io::stderr().flush().ok();
+                if !crate::QUIET.load(Ordering::Relaxed) {
+                    eprint!("\n[Ctrl-C: forcing shutdown, exiting in 2s...]\n");
+                    std::io::stderr().flush().ok();
+                }
             }
             _ => {
-                eprintln!("\n[Ctrl-C: immediate exit]");
+                if !crate::QUIET.load(Ordering::Relaxed) { eprintln!("\n[Ctrl-C: immediate exit]"); }
                 std::process::exit(130);
             }
         }
@@ -190,7 +201,7 @@ fn main() {
         if press_count.load(Ordering::SeqCst) >= 2 {
             let deadline = force_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
             if Instant::now() >= *deadline {
-                eprintln!("[forced exit — transcription incomplete]");
+                if !QUIET.load(Ordering::Relaxed) { eprintln!("[forced exit — transcription incomplete]"); }
                 println!();
                 std::process::exit(130);
             }
