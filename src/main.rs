@@ -30,7 +30,7 @@ fn main() {
     // ── Channel: VAD thread  →  Inference thread (complete speech clips) ──
     let (clip_tx, clip_rx) = mpsc::sync_channel::<(Vec<f32>, String, Instant)>(1); // bounded: backpressure to VAD
 
-    // ── Optional recording channel (tee from cpal callback) ────────────────
+    // ── Optional recording channel (tee from cpal callback or VAD thread) ───
     // An *unbounded* mpsc channel is used so the cpal callback's send() never
     // blocks or drops frames.  A guard clone of the sender is kept in main;
     // it is dropped only after both vad_handle and infer_handle have been
@@ -44,12 +44,20 @@ fn main() {
         (None, None, None)
     };
 
+    // When --record-speech-only is set, the VAD thread tees speech clips to
+    // the recorder instead of the cpal callback, so silence is never written.
+    let (cpal_record_tx, vad_record_tx) = if cfg.record_speech_only {
+        (None, record_tx)
+    } else {
+        (record_tx, None)
+    };
+
     // ── Stage 1: audio capture ──────────────────────────────────────────────
     // Dropping `stream` closes the sender inside the cpal callback, which causes
     // raw_rx to drain and return Err — the normal shutdown signal to the VAD thread.
     // The record_tx inside the callback closes at the same time, but record_tx_guard
     // keeps the recorder channel open until we explicitly drop it below.
-    let (stream, raw_rx) = audio::build_input_stream(SAMPLE_RATE, record_tx);
+    let (stream, raw_rx) = audio::build_input_stream(SAMPLE_RATE, cpal_record_tx);
     eprintln!("Listening... (Ctrl+C to stop)\n");
 
     // ── Stage 1b: recorder thread (optional) ────────────────────────────────
@@ -66,7 +74,12 @@ fn main() {
             RecordQuality::High   => "64kbps",
             RecordQuality::Max    => "max VBR",
         };
-        eprintln!("[recorder] writing to {:?} (quality: {})", path, label);
+        eprintln!(
+            "[recorder] writing to {:?} (quality: {}, mode: {})",
+            path,
+            label,
+            if cfg.record_speech_only { "speech-only" } else { "raw" },
+        );
         Some(recorder::spawn_recorder_thread(path, SAMPLE_RATE, bitrate, rx))
     } else {
         None
@@ -88,6 +101,8 @@ fn main() {
         cfg.flush_silence_secs,
         raw_rx,
         clip_tx,
+        vad_record_tx,
+        cfg.trim_silence_ms,
         Arc::clone(&status),
     );
 
