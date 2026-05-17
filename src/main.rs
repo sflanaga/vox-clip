@@ -1,4 +1,5 @@
 mod audio;
+mod compress;
 mod config;
 mod recorder;
 mod status;
@@ -51,10 +52,14 @@ fn main() {
 
     // By default the VAD thread tees speech clips to the recorder (silence excluded).
     // With --record-raw the cpal callback feeds the recorder directly with everything.
-    let (cpal_record_tx, vad_record_tx) = if cfg.record_raw {
-        (record_tx, None)
+    // With --compress (speech-only mode), the inference thread owns the record_tx so
+    // the OGG receives post-compression audio — matching exactly what Whisper heard.
+    let (cpal_record_tx, vad_record_tx, infer_record_tx) = if cfg.record_raw {
+        (record_tx, None, None)
+    } else if cfg.compress {
+        (None, None, record_tx)
     } else {
-        (None, record_tx)
+        (None, record_tx, None)
     };
 
     // ── Stage 1: audio capture ──────────────────────────────────────────────
@@ -128,6 +133,17 @@ fn main() {
         SAMPLE_RATE,
         cfg.no_speech_threshold,
         cfg.logprob_threshold,
+        if cfg.compress {
+            Some(compress::CompressCfg {
+                threshold_db:  cfg.compress_threshold,
+                ratio:         cfg.compress_ratio,
+                makeup_gain_db: cfg.compress_makeup,
+                ..compress::CompressCfg::default()
+            })
+        } else {
+            None
+        },
+        infer_record_tx,
         clip_rx,
         Arc::clone(&status),
         tty_shared.as_ref().map(Arc::clone),
